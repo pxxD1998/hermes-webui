@@ -1971,6 +1971,8 @@ def _run_dictation_end_harness(
         let recognition=null;
         let _finalText='';
         let _prefix='';
+        let _micComposerProducerToken='composer-mic';
+        function _micProducerIsCurrent(handle){{return handle===_micComposerProducerToken;}}
         let _dictationLastContribution=null;
         let _dictationRecordingId=0;
         let _isRecording=false;
@@ -2293,15 +2295,22 @@ def test_dictation_and_voice_mode_writes_route_through_the_composer_transaction(
     voice_start = BOOT_JS.index("_recognition.onresult=(event)=>{")
     voice_end = BOOT_JS.index("_recognition.onend=()=>{", voice_start)
     voice_result = BOOT_JS[voice_start:voice_end]
-    assert "_composerCommitProducerText(final||interim,'voice-mode')" in voice_result
+    # The voice-mode follow-up routes this producer through the ownership API
+    # with a lifecycle token instead of a static producer name: a superseded
+    # recognition lifecycle must not write the visible composer, while an
+    # active one still goes through the transaction.
+    assert "_composerSetText(" in voice_result
+    assert "lifecycleProducerToken" in voice_result
     assert voice_result.count("ta.value=final||interim") == 1
-    assert voice_result.index("_composerCommitProducerText") < voice_result.index(
-        "}else{\n        ta.value=final||interim"
+    assert voice_result.index("_composerSetText(") < voice_result.index(
+        "else if(_recognition===lifecycleRecognition)ta.value=final||interim"
     )
 
     send_start = BOOT_JS.index("function _voiceModeSend(){")
     send_end = BOOT_JS.index("function _speakResponse(){", send_start)
-    assert "_composerPendingOrVisibleText()" in BOOT_JS[send_start:send_end]
+    voice_send = BOOT_JS[send_start:send_end]
+    assert "_composerProducerOwnerState(producerHandle)" in voice_send
+    assert "_composerPendingText()" in voice_send
 
     input_start = BOOT_JS.index("$('msg').addEventListener('input',()=>{")
     input_end = BOOT_JS.index("// #5514/#5515", input_start)

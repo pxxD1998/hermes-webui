@@ -97,6 +97,10 @@ function showToast(m) { toasts.push(m); }
 function t(k) { return k; }
 function _applyDeferredServerSttFlip() {}
 function _micToastKeyForRecognitionError() { return null; }
+// Composer-ownership producer token introduced by the dictation follow-up:
+// the recognizer captures a lifecycle handle and only that handle may send.
+let _micComposerProducerToken = 'composer-mic';
+function _micProducerIsCurrent(handle) { return handle === _micComposerProducerToken; }
 function _setRecording(on) {
   window._micActive = on;
   if (!on) { _finalText = ''; _prefix = ''; }

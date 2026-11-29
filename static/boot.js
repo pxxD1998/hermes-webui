@@ -1124,6 +1124,45 @@ function _micOriginNeedsSecureContext(){
   return protocol==='http:'&&!_micIsLocalhostOrLoopback(loc.hostname);
 }
 
+function _composerProducerOwnerState(producerHandle){
+  const input=$('msg');
+  if(!producerHandle||typeof _composerProducerContext!=='function'){
+    return {
+      sid:S.session&&S.session.session_id,profile:S.activeProfile||'default',
+      text:input?input.value:'',visible:true,
+    };
+  }
+  const context=_composerProducerContext(null,producerHandle,null);
+  if(!context||context.drop)return null;
+  const visible=typeof _composerOwnerIsVisible==='function'
+    ? _composerOwnerIsVisible(context.ownerSid,context.ownerProfile)
+    : !!(S.session&&S.session.session_id===context.ownerSid);
+  if(visible){
+    return {
+      sid:context.ownerSid,profile:context.ownerProfile,
+      text:input?input.value:'',visible:true,
+    };
+  }
+  const remembered=typeof _composerRememberedOwnerSnapshot==='function'
+    ? _composerRememberedOwnerSnapshot(context.ownerSid,context.ownerProfile)
+    : null;
+  if(remembered){
+    return {sid:context.ownerSid,profile:context.ownerProfile,text:remembered.text,visible:false};
+  }
+  if(context.ownerSid==null&&producerHandle.generation!=null
+    &&typeof _composerOwnershipTransition!=='undefined'
+    &&_composerOwnershipTransition
+    &&_composerOwnershipTransition.generation===producerHandle.generation
+    &&producerHandle.ownerRole==='destination'){
+    return {
+      sid:null,profile:context.ownerProfile,
+      text:typeof _composerPendingText==='function'?_composerPendingText():'',visible:false,
+    };
+  }
+  return null;
+}
+
+
 function _micToastKeyForRecognitionError(error){
   if((error==='not-allowed'||error==='service-not-allowed'||error==='audio-capture')
       && _micOriginNeedsSecureContext()){
@@ -1221,6 +1260,32 @@ function _micToastKeyForRecognitionError(error){
   let _dictationLastContribution=null;
   let _dictationRecordingId=0;
   let _isRecording=false;
+  // Composer-ownership producer token: every capture/lifecycle gets a handle
+  // and only its own handle may write the composer or send.
+  let _micComposerProducerToken='composer-mic';
+  function _micProducerIsCurrent(producerHandle){
+    return producerHandle===_micComposerProducerToken;
+  }
+  // Every unfinished capture settles independently: a profile switch must be
+  // able to wait for all of them before it snapshots the source draft.
+  const _pendingMicSettlements=new Set();
+  function _beginMicSettlement(){
+    let settled=false;
+    let resolveSettlement;
+    const promise=new Promise(resolve=>{resolveSettlement=resolve;});
+    _pendingMicSettlements.add(promise);
+    return ()=>{
+      if(settled)return;
+      settled=true;
+      _pendingMicSettlements.delete(promise);
+      resolveSettlement();
+    };
+  }
+  async function _stopAndSettleComposerDictation(){
+    const settlements=[..._pendingMicSettlements];
+    if(settlements.length)await Promise.all(settlements);
+  }
+  window._stopAndSettleComposerDictation=_stopAndSettleComposerDictation;
   // #5294 salvage — mobile composer-mic dictation continuity.
   // _speechStopRequested distinguishes an intentional stop (send/toggle) from a
   // natural pause so onend only auto-restarts on real pauses. _micWakeLock keeps
@@ -1283,11 +1348,15 @@ function _micToastKeyForRecognitionError(error){
   }
   window._applyDictationAppendPreference=_applyDictationAppendPreference;
 
-  async function _sendRawAudio(blob){
+  async function _sendRawAudio(blob,producerHandle=_micComposerProducerToken){
+    if(!_micProducerIsCurrent(producerHandle))return;
+    const ownerState=_composerProducerOwnerState(producerHandle);
+    if(!ownerState)return;
     const ext=(blob.type&&blob.type.includes('ogg'))?'ogg':'webm';
     const file=new File([blob],`voice-input-${Date.now()}.${ext}`,{type:blob.type||`audio/${ext}`});
-    S.pendingFiles.push(file);
-    renderTray();
+    if(typeof _composerAddFiles==='function')_composerAddFiles([file],null,producerHandle);
+    else S.pendingFiles.push(file);
+    if(typeof _composerOwnershipTransition==='undefined'||!_composerOwnershipTransition)renderTray();
     // An explicit Send-button click while recording sets _micPendingSend — that
     // is an unambiguous send intent, so honor it even when the composer already
     // has text (mirrors the transcribe path). Otherwise (manual mic-stop): send
@@ -1295,8 +1364,8 @@ function _micToastKeyForRecognitionError(error){
     // user can keep composing.
     if(window._micPendingSend){
       window._micPendingSend=false;
-      send();
-    }else if(!ta.value.trim()){
+      if(ownerState.visible)send();
+    }else if(ownerState.visible&&!String(ownerState.text||'').trim()){
       send();
     }else{
       showToast(t('voice_raw_attached'));
@@ -1782,6 +1851,8 @@ function _micToastKeyForRecognitionError(error){
         showToast(t('mic_network'));
       };
       recorder.onstop=async()=>{
+        const settleCapture=_beginMicSettlement();
+        try{
         const isCurrentCapture=mediaRecorder===recorder||mediaStream===captureStream;
         if(mediaRecorder===recorder) mediaRecorder=null;
         _isRecording=false;
@@ -1805,6 +1876,7 @@ function _micToastKeyForRecognitionError(error){
           window._micPendingSend=false;
         }
         _applyDeferredServerSttFlip();
+        }finally{ settleCapture(); }
       };
       _activeCaptureMode=captureMode;
       mediaRecorder=recorder;
@@ -2146,6 +2218,7 @@ window.renderTranscript=function(container, messages, opts){
 
   let _voiceModeState='idle'; // idle | listening | thinking | speaking
   let _recognition=null;
+  let _voiceComposerProducerToken='voice-mode';
   let _silenceTimer=null;
   // Capture the session id at thinking-time so the TTS callback won't read
   // a different session's last assistant reply if the user navigated away
@@ -2280,8 +2353,15 @@ window.renderTranscript=function(container, messages, opts){
     }
     _clearBrowserTtsRecovery();
     _setState('listening');
+    const lifecycleProducerToken=typeof _newComposerProducerHandle==='function'
+      ? _newComposerProducerHandle('voice-mode')
+      : (typeof _newComposerProducerToken==='function'
+        ? _newComposerProducerToken('voice-mode')
+        : `voice-mode-${Date.now()}`);
+    _voiceComposerProducerToken=lifecycleProducerToken;
 
     _recognition=new SpeechRecognition();
+    const lifecycleRecognition=_recognition;
     _recognition.continuous=localStorage.getItem('hermes-voice-continuous')==='true';
     _recognition.interimResults=true;
     _recognition.lang=(typeof _locale!=='undefined'&&_locale._speech)||'en-US';
@@ -2291,7 +2371,8 @@ window.renderTranscript=function(container, messages, opts){
     _recognition.onstart=()=>{ _finalText=''; };
 
     _recognition.onresult=(event)=>{
-      // Reset silence timer on any result
+      if(_recognition!==lifecycleRecognition)return;
+      // Reset only this active lifecycle's silence timer on any result.
       clearTimeout(_silenceTimer);
       let interim='';
       let final=_finalText;
@@ -2300,11 +2381,10 @@ window.renderTranscript=function(container, messages, opts){
         if(event.results[i].isFinal){ final+=txt; _finalText=final; }
         else{ interim+=txt; }
       }
-      if(typeof _composerCommitProducerText==='function'){
-        _composerCommitProducerText(final||interim,'voice-mode');
-      }else{
-        ta.value=final||interim;
-      }
+      if(typeof _composerSetText==='function')_composerSetText(
+        final||interim,final||interim,null,lifecycleProducerToken
+      );
+      else if(_recognition===lifecycleRecognition)ta.value=final||interim;
       autoResize();
 
       // Auto-send on silence after final result
@@ -2316,6 +2396,7 @@ window.renderTranscript=function(container, messages, opts){
     };
 
     _recognition.onend=()=>{
+      if(_recognition!==lifecycleRecognition)return;
       clearTimeout(_silenceTimer);
       // If we have text and haven't sent yet, send it
       if(_finalText&&_voiceModeActive&&_voiceModeState==='listening'){
@@ -2327,6 +2408,7 @@ window.renderTranscript=function(container, messages, opts){
     };
 
     _recognition.onerror=(event)=>{
+      if(_recognition!==lifecycleRecognition)return;
       clearTimeout(_silenceTimer);
       if(event.error==='no-speech'||event.error==='aborted'){
         // Restart if still active
@@ -2347,7 +2429,7 @@ window.renderTranscript=function(container, messages, opts){
       }
     };
 
-    try{ _recognition.start(); }catch(e){
+    try{ lifecycleRecognition.start(); }catch(e){
       // Already started or other error — retry shortly
       setTimeout(()=>{ if(_voiceModeActive) _startListening(); },1000);
     }
@@ -2355,21 +2437,66 @@ window.renderTranscript=function(container, messages, opts){
 
   function _voiceModeSend(){
     if(!_voiceModeActive) return;
-    const text=((typeof _composerPendingOrVisibleText==='function'
-      ? _composerPendingOrVisibleText() : ta.value)||'').trim();
-    if(!text){
-      ta.value='';
+    const producerHandle=_voiceComposerProducerToken;
+    const resolveOwner=()=>_composerProducerOwnerState(producerHandle);
+    const retireStaleSend=()=>{
+      _voiceModeThinkingSid=null;
+      try{if(_recognition)_recognition.abort();}catch(_){}
+      _recognition=null;
+      _startListening();
+    };
+    const initialOwner=resolveOwner();
+    const pendingDestination=!!(
+      initialOwner&&!initialOwner.visible&&producerHandle
+      &&producerHandle.generation!=null&&producerHandle.ownerRole==='destination'
+      &&typeof _newSessionInFlight!=='undefined'&&_newSessionInFlight
+    );
+    if(!initialOwner||(!initialOwner.visible&&!pendingDestination)){
+      retireStaleSend();return;
+    }
+    const text=String(initialOwner.text||'').trim();
+    // While a New Session handoff is pending, recognised speech is buffered.
+    const pendingText=!text&&typeof _composerPendingText==='function'
+      ? String(_composerPendingText()||'').trim() : '';
+    if(!text&&!pendingText){
+      if(typeof _composerSetText==='function')_composerSetText(
+        '','',null,_voiceComposerProducerToken
+      );
+      else ta.value='';
       setTimeout(()=>{ if(_voiceModeActive) _startListening(); },300);
       return;
     }
     _setState('thinking');
-    // Pin the active session id so the TTS callback won't speak a different
-    // session's reply if the user navigates away mid-stream.
-    _voiceModeThinkingSid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
     try{ if(_recognition) _recognition.abort(); }catch(_){}
     _recognition=null;
-    // send() is global from boot.js
-    if(typeof send==='function') send();
+    const commitSend=()=>{
+      const settledOwner=resolveOwner();
+      if(!settledOwner||!settledOwner.visible){retireStaleSend();return;}
+      const settled=String(settledOwner.text||'').trim()||(typeof _composerPendingText==='function'
+        ? String(_composerPendingText()||'').trim() : '');
+      if(!settled){ setTimeout(()=>{ if(_voiceModeActive) _startListening(); },300); return; }
+      // Pin the receiving session so TTS won't speak another session's reply.
+      _voiceModeThinkingSid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
+      // send() is global from boot.js
+      if(typeof send==='function') send();
+    };
+    if(typeof _newSessionInFlight!=='undefined'&&_newSessionInFlight){
+      // Let the handoff settle first: its drained transcript is what send() captures.
+      Promise.resolve(_newSessionInFlight).then(result=>{
+        if(!_voiceModeActive)return;
+        if(typeof _newSessionResultWasSuperseded==='function'
+          &&_newSessionResultWasSuperseded(result)){
+          _voiceModeThinkingSid=null;
+          _startListening();
+          return;
+        }
+        commitSend();
+      },()=>{
+        if(_voiceModeActive)retireStaleSend();
+      });
+      return;
+    }
+    commitSend();
   }
 
   function _speakResponse(){
@@ -2701,19 +2828,28 @@ window.renderTranscript=function(container, messages, opts){
   // We override autoReadLastAssistant so that if voice mode is active, we use our
   // own speak-and-resume flow instead of the default auto-read.
   const _origAutoRead=(typeof autoReadLastAssistant==='function')?autoReadLastAssistant:null;
-  window.autoReadLastAssistant=function(){
+  const _voiceAutoReadHook=function(){
     if(_voiceModeActive&&_voiceModeState==='thinking'){
       _speakResponse();
       return;
     }
     if(_origAutoRead) _origAutoRead.apply(this,arguments);
   };
+  // The hook has to outlive both _deactivate() and a context switch. Removing it
+  // leaves the next _activate() without a completion signal, so the following
+  // reply would never leave 'thinking'. Re-installing is idempotent: the wrapper
+  // is a pass-through while Voice Mode is inactive.
+  function _installAutoReadHook(){
+    window.autoReadLastAssistant=_voiceAutoReadHook;
+  }
+  _installAutoReadHook();
 
   function _activate(){
     if(_micOriginNeedsSecureContext()){
       showToast(t('mic_insecure_origin'));
       return;
     }
+    _installAutoReadHook();
     _voiceModeActive=true;
     modeBtn.classList.add('active');
     _setButtonTooltip(modeBtn, t('voice_mode_toggle_active'));
@@ -2742,11 +2878,42 @@ window.renderTranscript=function(container, messages, opts){
     try{ if(_recognition) _recognition.abort(); }catch(_){}
     _recognition=null;
     if(typeof stopTTS==='function') stopTTS();
-    // Restore original autoReadLastAssistant
-    if(_origAutoRead) window.autoReadLastAssistant=_origAutoRead;
+    // Keep the completion hook installed: _activate() relies on it, and it is a
+    // pass-through while Voice Mode is inactive.
+    _installAutoReadHook();
     // Clear textarea if it was only voice input
-    ta.value='';
+    if(typeof _composerSetText==='function')_composerSetText(
+      '','',null,_voiceComposerProducerToken
+    );
+    else ta.value='';
     autoResize();
+  }
+
+  // A profile/chat switch persists the composer draft before changing the
+  // cookie. Voice Mode must stop listening before that snapshot: a result
+  // landing during the awaited save writes text the save never sees. Unlike
+  // _deactivate(), this keeps the composer text: those words are exactly the
+  // draft the switch is about to persist.
+  function _suspendForContextSwitch(){
+    const wasActive=_voiceModeActive;
+    _voiceModeActive=false;
+    _voiceModeState='idle';
+    _voiceModeThinkingSid=null;
+    _browserTtsSuppressNextErrorRearm=false;
+    if(wasActive){
+      modeBtn.classList.remove('active');
+      _setButtonTooltip(modeBtn, t('voice_mode_toggle'));
+      bar.style.display='none';
+    }
+    clearTimeout(_silenceTimer);
+    _clearBrowserTtsRecovery();
+    _clearVoiceMicRearm();
+    try{ if(_recognition) _recognition.abort(); }catch(_){}
+    _recognition=null;
+    if(typeof stopTTS==='function') stopTTS();
+    // A context switch only suspends recognition. The completion hook stays
+    // installed so a later _activate() still resumes listening on the next reply.
+    _installAutoReadHook();
   }
 
   modeBtn.onclick=()=>{
@@ -2761,6 +2928,7 @@ window.renderTranscript=function(container, messages, opts){
   // Expose for external use
   window._voiceModeActive=()=>_voiceModeActive;
   window._voiceModeDeactivate=_deactivate;
+  window._voiceModeSuspendForContextSwitch=_suspendForContextSwitch;
   window._voiceModeImmediateSend=_voiceModeSend;
 })();
 function _currentSessionIsReusableEmptyChat(){
