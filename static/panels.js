@@ -7866,11 +7866,89 @@ async function switchToProfile(name) {
   // `typeof`-tolerant because the frontend test harnesses eval this function in
   // isolation, without panels.js's module scope (where the counter lives).
   let _tabVisGuardHeld = false;
+  // #6423 split: a replacement New Chat runs after the profile cookie changes.
+  // Persist the source owner's draft while the OLD profile still owns the
+  // cookie, then hand that exact owner to newSession() so it does not repeat a
+  // cross-profile draft write that the backend correctly rejects with 409.
+  let _savedSourceDraftForReplacement = null;
+  const _profileSwitchComposer = $('msg');
+  const _restoreComposerFocus = !!(
+    _profileSwitchComposer && typeof document !== 'undefined'
+    && document.activeElement === _profileSwitchComposer
+  );
+  // Freeze every composer producer for the transition: a keystroke, dictation
+  // callback or Voice Mode result landing during the awaited draft save writes
+  // text that snapshot never sees.
+  const setProfileSwitchComposerPending = pending => {
+    const composerIds=['msg','fileInput','btnAttach','btnSavedPrompts','btnMic','btnVoiceMode'];
+    for(const id of composerIds){
+      const control=$(id);
+      if(!control)continue;
+      if(typeof _composerControlSetDisabledReason==='function'){
+        _composerControlSetDisabledReason(control,'profile-switch',!!pending);
+      }else control.disabled=!!pending;
+    }
+    if(typeof document!=='undefined'&&document.querySelectorAll){
+      document.querySelectorAll('#attachTray button').forEach(control=>{
+        if(typeof _composerControlSetDisabledReason==='function'){
+          _composerControlSetDisabledReason(control,'profile-switch',!!pending);
+        }else control.disabled=!!pending;
+      });
+    }
+  };
 
   // #4671 CORE: the skeleton/embargo/generation setup is INSIDE the try so the
   // _switchGen-guarded finally always lifts the embargo — a throw in this synchronous
   // setup can't leak the embargo and freeze the sidebar (Codex re-gate 4).
   try {
+    // #6423 split: freeze native composer producers for the whole transition,
+    // then persist the source owner's draft while the old profile still owns
+    // the cookie. Voice dictation may still be committing a final browser
+    // result or awaiting server transcription, so settle it first (the hooks
+    // exist only once the dictation follow-up lands; typeof-guarded).
+    setProfileSwitchComposerPending(true);
+    if (typeof window !== 'undefined'
+        && typeof window._voiceModeSuspendForContextSwitch === 'function') {
+      window._voiceModeSuspendForContextSwitch();
+    }
+    if (typeof window !== 'undefined'
+        && typeof window._stopAndSettleComposerDictation === 'function') {
+      let _dictationSettlementTimeout = null;
+      try {
+        await Promise.race([
+          window._stopAndSettleComposerDictation(),
+          new Promise((_resolve, reject) => {
+            _dictationSettlementTimeout = setTimeout(() => {
+              // Changing the profile cookie under a still-pending transcription
+              // drops the source draft (409), so abort the switch instead.
+              reject(new Error(t('profile_switch_dictation_pending')));
+            }, 10000);
+          }),
+        ]);
+      } finally {
+        if (_dictationSettlementTimeout !== null) clearTimeout(_dictationSettlementTimeout);
+      }
+    }
+    if (S.session
+        && typeof _saveComposerDraftNow === 'function'
+        && !(typeof _isReadOnlySession === 'function' && _isReadOnlySession(S.session))) {
+      const sourceSid = S.session.session_id;
+      const sourceProfile = String(S.session.profile || _prevProfileName || 'default').trim() || 'default';
+      const sourceText = ($('msg') || {}).value || '';
+      const sourceFiles = Array.isArray(S.pendingFiles) ? [...S.pendingFiles] : [];
+      // A restored goal continuation keeps its token only while the text still
+      // matches the draft; an edited draft never carries the old token.
+      let sourceContId = '';
+      if (typeof _peekRestoredGoalContinuationDraft === 'function') {
+        const peeked = _peekRestoredGoalContinuationDraft();
+        if (peeked && peeked.id
+            && String(peeked.text || '').trim() === sourceText.trim()) {
+          sourceContId = peeked.id;
+        }
+      }
+      await _saveComposerDraftNow(sourceSid, sourceText, sourceFiles, sourceContId, {rejectOnError:true, ownerProfile:sourceProfile});
+      _savedSourceDraftForReplacement = {session_id:sourceSid, profile:sourceProfile};
+    }
     // Invalidate any in-flight/queued session-list render BEFORE showing the skeleton,
     // so a pre-switch /api/sessions response (old profile's rows, issued before the
     // switch) can't resolve, pass the generation guard, clear the skeleton flag, and
@@ -8078,7 +8156,11 @@ async function switchToProfile(name) {
       // The current session has messages and belongs to the previous profile.
       // Start a new session for the new profile so nothing gets cross-tagged.
       const workspaceVisible = typeof _workspacePanelMode !== 'undefined' && _workspacePanelMode !== 'closed';
-      await newSession(false, {awaitWorkspaceLoad: workspaceVisible, worktree: false});
+      await newSession(false, {
+        awaitWorkspaceLoad: workspaceVisible,
+        worktree: false,
+        savedSourceDraft: _savedSourceDraftForReplacement,
+      });
       if (_switchGen !== _profileSwitchGeneration) return false;
       // Keep topbar chips (workspace/profile) in sync after creating the
       // new profile-scoped session.
@@ -8178,6 +8260,23 @@ async function switchToProfile(name) {
     return false;
   } finally {
     if (_reasoningSwitchHeld) _endReasoningProfileSwitch();
+    if (_switchGen === _profileSwitchGeneration) {
+      setProfileSwitchComposerPending(false);
+      if (typeof updateSendBtn === 'function') updateSendBtn();
+      // A queued turn must not drain while the source draft save is pending;
+      // now that the composer is released, let the visible session resume.
+      if (typeof _resumeQueuedSessionMessageIfComposerEmpty === 'function') {
+        _resumeQueuedSessionMessageIfComposerEmpty();
+      }
+      // Only hand focus back when nothing else claimed it meanwhile.
+      const _focusIsFree = typeof document === 'undefined' || !document.activeElement
+        || document.activeElement === document.body;
+      if (_restoreComposerFocus && _focusIsFree && _profileSwitchComposer
+          && !_profileSwitchComposer.disabled
+          && typeof _profileSwitchComposer.focus === 'function') {
+        _profileSwitchComposer.focus();
+      }
+    }
     // Always remove loading indicator regardless of success or failure
     if (_switchGen === _profileSwitchGeneration && _chip) { _chip.classList.remove('switching'); _chip.disabled = false; }
     if (_switchGen === _profileSwitchGeneration && _titlebarBtn) { _titlebarBtn.classList.remove('switching'); _titlebarBtn.disabled = false; }
